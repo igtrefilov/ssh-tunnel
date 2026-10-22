@@ -31,6 +31,10 @@ done
     printf 'A valid --profile is required.\n' >&2; exit 2;
 }
 (( confirmed )) || { printf 'Refusing without --yes.\n' >&2; exit 1; }
+if systemctl is-active --quiet ssh-tunnel-lan.service; then
+    printf 'Stop the active LAN gateway with sudo ssh-tunnel-lan stop before uninstalling client tools.\n' >&2
+    exit 1
+fi
 
 config_root=${XDG_CONFIG_HOME:-$HOME/.config}
 profile_file=$config_root/ssh-tunnel/client/$profile.env
@@ -79,6 +83,8 @@ if (( remove_tools )); then
         "$config_root/systemd/user/ssh-tunnel-client@.service" \
         "$HOME/.local/libexec/ssh-tunnel/ssh-tunnel-client-run" \
         "$HOME/.local/libexec/ssh-tunnel/ssh-tunnel-http-bridge" \
+        "$HOME/.local/libexec/ssh-tunnel/ssh-tunnel-lan-bridge" \
+        "$HOME/.local/bin/ssh-tunnel-lan" \
         "$HOME/.local/bin/ssh-tunnel-exec" \
         "$HOME/.local/bin/ssh-tun-exec"
     systemctl --user daemon-reload

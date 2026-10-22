@@ -18,7 +18,9 @@ done < <(
         -type f -name '*.sh' -print0
     find "$REPOSITORY_ROOT/clients/linux/bin" -type f \
         ! -path '*/__pycache__/*' \
-        ! -name 'ssh-tunnel-http-bridge' -print0
+        ! -name 'ssh-tunnel-http-bridge' \
+        ! -name 'ssh-tunnel-lan' \
+        ! -name 'ssh-tunnel-lan-bridge' -print0
 )
 
 ssh-keygen -q -t ed25519 -N '' -f "$temporary_directory/client"
@@ -56,4 +58,8 @@ PYTHONPYCACHEPREFIX="$temporary_directory/pycache" \
 PYTHONPYCACHEPREFIX="$temporary_directory/pycache" \
     python3 -m py_compile "$REPOSITORY_ROOT/clients/linux/bin/ssh-tunnel-http-bridge"
 python3 "$REPOSITORY_ROOT/tests/integration/test_http_bridge.py"
+PYTHONPYCACHEPREFIX="$temporary_directory/pycache" \
+    python3 -m py_compile "$REPOSITORY_ROOT/clients/linux/bin/ssh-tunnel-lan" \
+    "$REPOSITORY_ROOT/clients/linux/bin/ssh-tunnel-lan-bridge"
+python3 -B "$REPOSITORY_ROOT/tests/integration/test_lan_bridge.py"
 printf 'Shell and deployment smoke tests passed.\n'
