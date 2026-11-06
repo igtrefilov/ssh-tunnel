@@ -402,6 +402,9 @@ public final class TunnelService extends VpnService {
                     if (result != null) {
                         if (online && tunnelOnline.get() && connection == sshConnection) {
                             failures = result.route ? 0 : failures + 1;
+                            if (failures == 1) {
+                                TunnelLog.event(this, "Active route probe missed; allowing longer mobile recovery");
+                            }
                             if (failures >= ONLINE_ROUTE_FAILURE_THRESHOLD) {
                                 TunnelLog.event(this, "Active route probe failed three times; reconnecting");
                                 IoScope scope = connectionScope;
@@ -626,7 +629,7 @@ public final class TunnelService extends VpnService {
                 channel.setOrgIPAddress("127.0.0.1");
                 channel.setOrgPort(0);
                 scope.check();
-                channel.connect(DiagnosticProber.DEADLINE_MS);
+                channel.connect(DiagnosticProber.ONLINE_ROUTE_DEADLINE_MS);
                 return true;
             } catch (Exception e) {
                 return false;

@@ -13,6 +13,9 @@ final class DiagnosticProber implements AutoCloseable {
     interface Permission { boolean allowed(); }
     interface RouteProbe { boolean probe(IoScope scope); }
     static final int DEADLINE_MS = 1200;
+    // A direct-tcpip channel crosses both SSH hops. Mobile latency can exceed
+    // the short deadline used for offline classification without losing the route.
+    static final int ONLINE_ROUTE_DEADLINE_MS = 5000;
     private final ThreadPoolExecutor executor = new ThreadPoolExecutor(3, 3, 0,
             TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(3));
     private volatile Round current;
@@ -51,7 +54,8 @@ final class DiagnosticProber implements AutoCloseable {
             submit(round, 2, scope -> reachable(context, "google.com", 443, scope));
         }
         try {
-            round.completed.await(DEADLINE_MS, TimeUnit.MILLISECONDS);
+            round.completed.await(online ? ONLINE_ROUTE_DEADLINE_MS : DEADLINE_MS,
+                    TimeUnit.MILLISECONDS);
             return new Result(round.answers.get(0) != 0, round.answers.get(1) != 0, round.answers.get(2) != 0);
         } finally { round.scope.close(); }
     }
