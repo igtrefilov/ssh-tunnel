@@ -58,6 +58,7 @@ final class CoreTests: XCTestCase {
         profile.jump.host = "jump.example.com"
         let files = try OpenSSH.files(profile: profile, directory: URL(fileURLWithPath: "/tmp/example"))
         XCTAssertTrue(files.config.contains("ProxyJump tunnel-jump"))
+        XCTAssertTrue(files.config.contains("LocalForward \"/tmp/example/s\" 127.0.0.1:1080"))
         XCTAssertTrue(files.config.contains("HostKeyAlias tunnel-gateway"))
         XCTAssertTrue(files.config.contains("HostKeyAlias tunnel-jump"))
         XCTAssertTrue(files.config.contains("IdentityFile \"/tmp/key name\""))

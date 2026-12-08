@@ -20,7 +20,7 @@ public enum OpenSSH {
         guard socket.utf8.count < 100, !socket.contains(":") else {
             throw TunnelError("The private SSH socket path is invalid.")
         }
-        let forward = try quote("\(socket):127.0.0.1:\(profile.socksPort)", absolutePath: true)
+        let forward = try quote(socket, absolutePath: true)
 
         func host(_ alias: String, _ node: SSHHost) throws -> String {
             """
@@ -33,7 +33,7 @@ public enum OpenSSH {
             """
         }
 
-        var config = try host("tunnel-gateway", gateway) + "\n    LocalForward \(forward)\n"
+        var config = try host("tunnel-gateway", gateway) + "\n    LocalForward \(forward) 127.0.0.1:\(profile.socksPort)\n"
         var hosts = "tunnel-gateway \(try gateway.pinnedKey())\n"
         if profile.useJump {
             config += "    ProxyJump tunnel-jump\n" + (try host("tunnel-jump", profile.jump)) + "\n"

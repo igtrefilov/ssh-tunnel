@@ -175,6 +175,7 @@ def sshd(directory, name, ssh_port, destination, identity, public_key, user):
     config = directory / (name + ".conf")
     config.write_text(f"""Port {ssh_port}
 ListenAddress 127.0.0.1
+PidFile "{directory / (name + ".pid")}"
 HostKey "{host_key}"
 AuthorizedKeysFile "{authorized}"
 StrictModes no
