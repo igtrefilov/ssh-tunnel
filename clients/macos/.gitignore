@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/
+*.xcconfig
+*.provisionprofile
+/App/Info.plist
+/Extension/Info.plist

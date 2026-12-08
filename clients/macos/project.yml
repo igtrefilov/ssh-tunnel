@@ -1,0 +1,65 @@
+name: SSHTunnel
+options:
+  deploymentTarget:
+    macOS: "13.0"
+packages:
+  SSHTunnelCore:
+    path: .
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_HARDENED_RUNTIME: YES
+targets:
+  SSHTunnel:
+    type: application
+    platform: macOS
+    sources: [App, Sources]
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: SSH Tunnel
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.tref.sshtunnel.macos
+        CODE_SIGN_ENTITLEMENTS: App/SSHTunnel.entitlements
+    dependencies:
+      - target: TunnelProxy
+        embed: true
+      - package: SSHTunnelCore
+        product: TunnelCore
+  TunnelProxy:
+    type: system-extension
+    platform: macOS
+    sources: [Extension, Sources]
+    info:
+      path: Extension/Info.plist
+      properties:
+        CFBundleDisplayName: SSH Tunnel Proxy
+        NSSystemExtensionUsageDescription: SSH Tunnel routes traffic from your selected apps to your SSH gateway.
+        NetworkExtension:
+          NEMachServiceName: $(TeamIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)
+          NEProviderClasses:
+            com.apple.networkextension.app-proxy: $(PRODUCT_MODULE_NAME).ProxyProvider
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.tref.sshtunnel.macos.proxy
+        CODE_SIGN_ENTITLEMENTS: Extension/TunnelProxy.entitlements
+    dependencies:
+      - package: SSHTunnelCore
+        product: TunnelCore
+  TransportProbe:
+    type: tool
+    platform: macOS
+    sources: [Probe, Sources]
+    dependencies:
+      - package: SSHTunnelCore
+        product: TunnelCore
+schemes:
+  SSHTunnel:
+    build:
+      targets:
+        SSHTunnel: all
+        TransportProbe: all
