@@ -36,7 +36,7 @@ final class SOCKSStream {
     func write(_ data: Data?, end: Bool = false) async throws {
         try await withCheckedThrowingContinuation { (resume: CheckedContinuation<Void, Error>) in
             connection.send(content: data, contentContext: end ? .finalMessage : .defaultMessage,
-                            isComplete: end, completion: .contentProcessed { error in
+                            isComplete: true, completion: .contentProcessed { error in
                 if let error { resume.resume(throwing: error) } else { resume.resume() }
             })
         }

@@ -65,6 +65,7 @@ final class TunnelController: ObservableObject {
         killSSH()
         directory = nil
         connected = false
+        socksReady = false
         if running { log("Disconnected") }
         running = false
         status = "Disconnected"
@@ -150,6 +151,11 @@ final class TunnelController: ObservableObject {
                 .sink { [weak self] _ in
                     Task { @MainActor in self?.updateStatus() }
                 }
+            for _ in 0..<50 {
+                guard generation == token else { return }
+                if candidate.connection.status == .connecting || candidate.connection.status == .connected { break }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
             // Avoid declaring success until both macOS routing and the remote SOCKS listener are ready.
             await supervise(directory, generation: token)
         } catch {

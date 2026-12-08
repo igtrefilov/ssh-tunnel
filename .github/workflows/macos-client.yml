@@ -36,8 +36,16 @@ jobs:
           test -d DerivedData/Build/Products/Debug/SSHTunnel.app/Contents/Library/SystemExtensions/net.tref.sshtunnel.macos.proxy.systemextension
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
+      - name: Build the pinned gateway
+        working-directory: .
+        run: |
+          gateway=server/gateway/third_party/hev-socks5-server
+          git submodule update --init --recursive "$gateway"
+          make -C "$gateway" -j2 REV_ID=8b9664d CFLAGS=-Wno-error
       - name: Exercise macOS SSH, TCP, UDP and independent host keys
-        run: python3 integration/transport.py DerivedData/Build/Products/Debug/TransportProbe
+        run: >-
+          python3 integration/transport.py DerivedData/Build/Products/Debug/TransportProbe
+          --backend ../../server/gateway/third_party/hev-socks5-server/bin/hev-socks5-server
       - name: Preserve unsigned test build
         uses: actions/upload-artifact@v4
         with:

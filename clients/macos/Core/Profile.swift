@@ -40,7 +40,7 @@ public struct SSHHost: Codable, Equatable, Identifiable {
         }
         let count = raw.prefix(4).reduce(0) { ($0 << 8) | Int($1) }
         guard count > 0, count < raw.count - 4,
-              String(data: raw.dropFirst(4).prefix(count), encoding: .utf8) == fields[0] else {
+              String(data: raw.dropFirst(4).prefix(count), encoding: .utf8) == String(fields[0]) else {
             throw TunnelError("The SSH host key is invalid.")
         }
         return "\(fields[0]) \(fields[1])"
@@ -71,7 +71,7 @@ public struct Profile: Codable, Equatable, Identifiable {
         guard UInt16(socksPort).map({ $0 > 0 }) == true else {
             throw TunnelError("Invalid gateway SOCKS port.")
         }
-        guard !applications.isEmpty, applications.allSatisfy(RoutePolicy.validIdentifier) else {
+        guard !applications.isEmpty, applications.count <= 512, applications.allSatisfy(RoutePolicy.validIdentifier) else {
             throw TunnelError("Select at least one valid application.")
         }
     }
