@@ -139,7 +139,8 @@ private struct TunnelWindow: View {
                             draft.activeGateway = host.id
                         }
                         Button("Remove") {
-                            draft.gateways.removeAll { $0.id == draft.activeGateway }
+                            let activeGateway = draft.activeGateway
+                            draft.gateways.removeAll { $0.id == activeGateway }
                             draft.activeGateway = draft.gateways.first?.id
                         }
                         .disabled(draft.gateways.count <= 1)

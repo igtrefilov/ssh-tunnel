@@ -15,6 +15,13 @@ public struct SOCKSAddress: Equatable {
     }
 
     public func encode() throws -> Data {
+        let bytes = Data(host.utf8)
+        // Darwin inet_pton accepts scoped IPv6 text, but SOCKS cannot encode a scope.
+        // Also reject NUL before handing a user-supplied hostname to the C parser.
+        guard !bytes.isEmpty, bytes.count <= 255,
+              bytes.allSatisfy({ $0 > 32 && $0 < 127 && $0 != 37 }) else {
+            throw TunnelError("Invalid SOCKS hostname.")
+        }
         var ipv4 = in_addr()
         var ipv6 = in6_addr()
         var result: Data
@@ -23,11 +30,7 @@ public struct SOCKSAddress: Equatable {
         } else if host.withCString({ inet_pton(AF_INET6, $0, &ipv6) }) == 1 {
             result = Data([4]) + withUnsafeBytes(of: &ipv6) { Data($0) }
         } else {
-            let bytes = Data(host.utf8)
-            guard !bytes.isEmpty, bytes.count <= 255,
-                  bytes.allSatisfy({ $0 > 32 && $0 < 127 && $0 != 37 && $0 != 58 }) else {
-                throw TunnelError("Invalid SOCKS hostname.")
-            }
+            guard !bytes.contains(58) else { throw TunnelError("Invalid SOCKS hostname.") }
             result = Data([3, UInt8(bytes.count)]) + bytes
         }
         return result + SOCKS.u16(port)

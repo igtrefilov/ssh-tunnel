@@ -29,8 +29,9 @@ jobs:
       - uses: actions/checkout@v4
       - run: swift test
       - name: Build app, system extension and transport probe
+        if: ${{ !cancelled() }}
         run: |
-          brew install xcodegen
+          command -v xcodegen || brew install xcodegen
           xcodegen generate
           xcodebuild -project SSHTunnel.xcodeproj -scheme SSHTunnel -configuration Debug -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
           test -d DerivedData/Build/Products/Debug/SSHTunnel.app/Contents/Library/SystemExtensions/net.tref.sshtunnel.macos.proxy.systemextension
@@ -46,8 +47,10 @@ jobs:
         run: >-
           python3 integration/transport.py DerivedData/Build/Products/Debug/TransportProbe
           --backend ../../server/gateway/third_party/hev-socks5-server/bin/hev-socks5-server
+      - name: Package unsigned test build
+        run: ditto -c -k --keepParent DerivedData/Build/Products/Debug/SSHTunnel.app DerivedData/SSHTunnel-unsigned.zip
       - name: Preserve unsigned test build
         uses: actions/upload-artifact@v4
         with:
           name: macos-unsigned-${{ matrix.runner }}
-          path: clients/macos/DerivedData/Build/Products/Debug/SSHTunnel.app
+          path: clients/macos/DerivedData/SSHTunnel-unsigned.zip
