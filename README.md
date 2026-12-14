@@ -99,6 +99,14 @@ Android exposes the same optional jump host, user and port in Settings. Its
 outer SSH session opens a restricted `direct-tcpip` channel; a second SSH
 handshake with independent host-key verification runs inside that channel.
 
+### Optional reverse link
+
+If the jump host cannot reliably open new connections to the gateway, use
+the [reverse SSH deployment](server/reverse/README.md). The gateway opens
+the transport back to the jump host. Android and Linux keep the same jump
+profile and gateway host key. The jump host restores direct routing when
+the reverse listener disappears.
+
 ## Android releases
 
 Build locally:
@@ -130,5 +138,5 @@ python3 tests/integration/test_ssh_routes.py \
 ```
 
 The integration test checks standard SOCKS5 TCP `CONNECT` for Linux and HEV
-UDP-in-TCP command `0x05` for Android, both directly and through a restricted
-SSH jump host.
+UDP-in-TCP command `0x05` for Android, over direct, restricted jump-host and
+reverse SSH links.

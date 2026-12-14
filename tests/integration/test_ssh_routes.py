@@ -60,7 +60,8 @@ def temporary_sshd(
         name: str,
         port: int,
         authorized_keys: Path,
-        permit_open: str) -> Iterator[Path]:
+        permit_open: str,
+        extra_config: str = "") -> Iterator[Path]:
     sshd = shutil.which("sshd")
     nologin = shutil.which("nologin")
     if sshd is None or nologin is None:
@@ -100,6 +101,7 @@ ForceCommand {nologin}
 MaxSessions 1
 UseDNS no
 LogLevel VERBOSE
+{extra_config}
 """,
         encoding="utf-8",
     )
@@ -193,6 +195,49 @@ def exercise_route(command: list[str], local_port: int, label: str) -> None:
         socks_contract.test_udp_in_tcp(local_port)
 
 
+def exercise_reverse(directory: Path, identity: Path, gateway_port: int,
+                     gateway_known_hosts: Path, socks_port: int) -> None:
+    """Run the rendered reverse SSH command and policy without changing host routing."""
+    deploy = Path(__file__).resolve().parents[2] / "server/reverse/deploy.py"
+    user = pwd.getpwuid(os.getuid()).pw_name
+    key = directory / "return-key"
+    run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key))
+    jump_port = socks_contract.free_tcp_port()
+    reverse_port = socks_contract.free_tcp_port()
+    flags = ["--dry-run", "--return-port", str(reverse_port), "--jump-port", str(jump_port),
+             "--gateway-port", str(gateway_port)]
+    jump = subprocess.check_output([
+        deploy, "jump", *flags, "--ssh-user", "test-client", "--gateway-host", "127.0.0.1",
+        "--public-key-file", key.with_suffix(".pub")], text=True)
+    entry, rest = jump.split("\n", 1)
+    policy, watcher = rest.split("#!/bin/bash", 1)
+    assert f"ip daddr 127.0.0.1 tcp dport {gateway_port} counter redirect to :{reverse_port}" in watcher
+    assert "id -u test-client" in watcher
+    authorized = directory / "return-authorized"
+    authorized.write_text(entry + "\n")
+    with temporary_sshd(directory, "return", jump_port, authorized, "none",
+                        policy.replace("revtun151", user).replace(".ssh/authorized_keys", str(authorized))) as host:
+        rendered = subprocess.check_output([
+            deploy, "gateway", *flags, "--jump-host", "127.0.0.1",
+            "--public-key-file", host], text=True)
+        pin, unit = rendered.split("\n", 1)
+        (directory / "known_hosts").write_text(pin + "\n")
+        command = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
+        command = command.removeprefix("ExecStart=").replace("%d/identity", str(key))
+        command = command.replace("%d/known_hosts", str(directory / "known_hosts"))
+        process = subprocess.Popen(shlex.split(command.replace("revtun151@", user + "@")))
+        try:
+            wait_for_port(reverse_port, process, "reverse SSH link")
+            local_port = socks_contract.free_tcp_port()
+            client = client_command(identity, reverse_port, gateway_known_hosts, local_port, socks_port)
+            # Connect to the return listener directly while checking the original gateway key.
+            client[1:1] = ["-o", f"HostKeyAlias=[127.0.0.1]:{gateway_port}"]
+            exercise_route(client, local_port, "reverse SSH route")
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("backend", type=Path)
@@ -256,6 +301,8 @@ def main() -> None:
                     "direct SSH route",
                 )
 
+                exercise_reverse(directory, identity, gateway_port, gateway_known_hosts, socks_port)
+
                 jump_port = socks_contract.free_tcp_port()
                 jump_authorized = directory / "jump-authorized_keys"
                 jump_authorized.write_text(
@@ -310,7 +357,7 @@ def main() -> None:
                 backend_process.kill()
                 backend_process.wait(timeout=3)
 
-    print("Direct and restricted jump-host SSH routes passed TCP and UDP-in-TCP checks")
+    print("Direct, reverse and restricted jump-host SSH routes passed TCP and UDP-in-TCP checks")
 
 
 if __name__ == "__main__":

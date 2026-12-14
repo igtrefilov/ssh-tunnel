@@ -1,0 +1,19 @@
+# Only the dedicated reverse forward from @GATEWAY_ID@, with no sessions or local forwards.
+Match User revtun@GATEWAY_ID@
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    AuthorizedKeysFile .ssh/authorized_keys
+    AllowTcpForwarding remote
+    PermitListen 127.0.0.1:@RETURN_PORT@
+    PermitOpen none
+    AllowStreamLocalForwarding no
+    GatewayPorts no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTTY no
+    PermitUserRC no
+    PermitTunnel no
+    MaxSessions 0
+    ClientAliveInterval 10
+    ClientAliveCountMax 3

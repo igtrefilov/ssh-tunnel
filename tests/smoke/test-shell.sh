@@ -22,6 +22,7 @@ done < <(
 )
 
 ssh-keygen -q -t ed25519 -N '' -f "$temporary_directory/client"
+bash "$REPOSITORY_ROOT/tests/smoke/test-reverse.sh" "$temporary_directory/client.pub"
 
 "$REPOSITORY_ROOT/server/gateway/deploy.sh" --dry-run \
     --public-key-file "$temporary_directory/client.pub" >/dev/null

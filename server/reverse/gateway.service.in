@@ -1,0 +1,25 @@
+[Unit]
+Description=Reverse SSH link to @JUMP_ID@ for the loopback SSH tunnel gateway
+Wants=network-online.target
+After=network-online.target ssh-tunnel-sshd.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+DynamicUser=yes
+LoadCredential=identity:/etc/ssh-return-@JUMP_ID@/identity
+LoadCredential=known_hosts:/etc/ssh-return-@JUMP_ID@/known_hosts
+ExecStart=/usr/bin/ssh -F /dev/null -4 -NT -p @JUMP_PORT@ -i %d/identity -o UserKnownHostsFile=%d/known_hosts -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no -o ConnectTimeout=5 -o ConnectionAttempts=1 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -R 127.0.0.1:@RETURN_PORT@:127.0.0.1:@GATEWAY_PORT@ revtun@GATEWAY_ID@@@JUMP_HOST@
+Restart=always
+RestartSec=4s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
