@@ -25,6 +25,10 @@ install -m 0755 "$CLIENT_DIR/bin/ssh-tunnel-client-run" \
     "$payload_directory/bin/ssh-tunnel-client-run"
 install -m 0755 "$CLIENT_DIR/bin/ssh-tunnel-http-bridge" \
     "$payload_directory/bin/ssh-tunnel-http-bridge"
+install -m 0755 "$CLIENT_DIR/bin/ssh-tunnel-lan-bridge" \
+    "$payload_directory/bin/ssh-tunnel-lan-bridge"
+install -m 0755 "$CLIENT_DIR/bin/ssh-tunnel-lan" \
+    "$payload_directory/bin/ssh-tunnel-lan"
 install -m 0755 "$CLIENT_DIR/bin/ssh-tunnel-exec" \
     "$payload_directory/bin/ssh-tunnel-exec"
 install -m 0644 "$CLIENT_DIR/systemd/ssh-tunnel-client@.service" \

@@ -299,6 +299,8 @@ if (( ! prepare_only )); then
     stop_http_bridge
 fi
 install -m 0755 "$SCRIPT_DIR/bin/ssh-tunnel-http-bridge" "$bridge_bin"
+install -m 0755 "$SCRIPT_DIR/bin/ssh-tunnel-lan-bridge" "$libexec_dir/ssh-tunnel-lan-bridge"
+install -m 0755 "$SCRIPT_DIR/bin/ssh-tunnel-lan" "$user_bin_dir/ssh-tunnel-lan"
 install -m 0755 "$SCRIPT_DIR/bin/ssh-tunnel-exec" "$user_bin_dir/ssh-tunnel-exec"
 ln -sfn ssh-tunnel-exec "$user_bin_dir/ssh-tun-exec"
 install -m 0644 "$SCRIPT_DIR/systemd/ssh-tunnel-client@.service" \

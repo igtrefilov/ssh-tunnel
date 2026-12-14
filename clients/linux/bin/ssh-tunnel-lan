@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Opt-in, temporary IPv4 LAN gateway using an existing SSH Tunnel profile.
+
+TCP and DNS use the SSH SOCKS endpoint. QUIC (UDP/443) is rejected so clients
+can fall back to TCP. Other UDP and ICMP use the normal internet connection.
+Only the selected LAN client's traffic is affected. No autostart is installed.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shlex
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+RUNTIME = Path('/run/ssh-tunnel-lan')
+STATE = RUNTIME / 'state.json'
+UNIT = 'ssh-tunnel-lan.service'
+CHAINS = [('nat', 'STLAN_NAT'), ('nat', 'STLAN_POST'),
+          ('filter', 'STLAN_INPUT'), ('filter', 'STLAN_FWD')]
+TCP_PORT, DNS_PORT = 12345, 12353
+
+
+def run(*command, check=True):
+    result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if check and result.returncode:
+        raise RuntimeError(f'{shlex.join(command)}: {result.stderr.strip() or result.stdout.strip()}')
+    return result
+
+
+def ipt(table, *args, check=True):
+    return run('iptables', '-w', '5', '-t', table, *args, check=check)
+
+
+def owner_account(name=None):
+    name = name or os.environ.get('SUDO_USER') or pwd.getpwuid(os.getuid()).pw_name
+    owner = pwd.getpwnam(name)
+    if owner.pw_uid == 0:
+        raise ValueError('run with sudo from the desktop account, or provide --owner USER')
+    return owner
+
+
+def read_profile(owner, profile):
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', profile):
+        raise ValueError('invalid profile name')
+    path = Path(owner.pw_dir) / '.config/ssh-tunnel/client' / f'{profile}.env'
+    values = {}
+    # Do not source a user-owned shell file as root. Read only literal fields.
+    wanted = {'LOCAL_SOCKS_ADDRESS', 'LOCAL_SOCKS_PORT', 'JUMP_HOST', 'SERVER_HOST'}
+    for line in path.read_text().splitlines():
+        key, separator, value = line.partition('=')
+        if separator and key in wanted:
+            tokens = shlex.split(value)
+            values[key] = tokens[0] if len(tokens) == 1 else ''
+    host = values['LOCAL_SOCKS_ADDRESS']
+    if not ipaddress.IPv4Address(host).is_loopback:
+        raise ValueError('the existing SOCKS endpoint must be IPv4 loopback')
+    port = int(values['LOCAL_SOCKS_PORT'])
+    if not 1 <= port <= 65535:
+        raise ValueError('invalid SOCKS port')
+    return values, host, port
+
+
+def helper_path(owner):
+    source = Path(__file__).resolve().with_name('ssh-tunnel-lan-bridge')
+    if source.is_file():
+        return source
+    return Path(owner.pw_dir) / '.local/libexec/ssh-tunnel/ssh-tunnel-lan-bridge'
+
+
+def recv_exact(connection, size):
+    result = bytearray()
+    while len(result) < size:
+        chunk = connection.recv(size - len(result))
+        if not chunk:
+            raise RuntimeError('unexpected end of proxy response')
+        result.extend(chunk)
+    return bytes(result)
+
+
+def dns_query():
+    name = b''.join(bytes([len(label)]) + label for label in b'www.youtube.com'.split(b'.')) + b'\0'
+    return b'\x53\x54\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00' + name + b'\x00\x01\x00\x01'
+
+
+def check_proxy(host, port, resolver):
+    response = run('curl', '--silent', '--show-error', '--noproxy', '',
+                   '--proxy', f'socks5h://{host}:{port}', '--connect-timeout', '8',
+                   '--max-time', '20', '--output', '/dev/null', '--write-out', '%{http_code}',
+                   'https://www.youtube.com/generate_204').stdout
+    if response != '204':
+        raise RuntimeError(f'YouTube connectivity check returned HTTP {response}')
+    # Verify TCP DNS really crosses this SOCKS endpoint before changing routing.
+    with socket.create_connection((host, port), timeout=12) as connection:
+        connection.sendall(b'\x05\x01\x00')
+        if recv_exact(connection, 2) != b'\x05\x00':
+            raise RuntimeError('SOCKS authentication method is unsupported')
+        connection.sendall(b'\x05\x01\x00\x01' + socket.inet_aton(resolver) + b'\x00\x35')
+        version, code, reserved, kind = recv_exact(connection, 4)
+        if (version, code, reserved) != (5, 0, 0):
+            raise RuntimeError('SOCKS connection to the DNS resolver failed')
+        size = {1: 4, 4: 16}.get(kind)
+        if kind == 3:
+            size = recv_exact(connection, 1)[0]
+        if size is None:
+            raise RuntimeError('invalid SOCKS address type')
+        recv_exact(connection, size + 2)
+        packet = dns_query()
+        connection.sendall(struct.pack('!H', len(packet)) + packet)
+        answer = recv_exact(connection, struct.unpack('!H', recv_exact(connection, 2))[0])
+        if len(answer) < 12 or answer[:2] != packet[:2] or not answer[2] & 0x80 or answer[3] & 15:
+            raise RuntimeError('DNS query through the SSH tunnel failed')
+
+
+def check_service(owner, profile, port):
+    command = ['systemctl', '--user', 'show', f'ssh-tunnel-client@{profile}.service', '-p', 'MainPID', '--value']
+    if os.geteuid() == 0:
+        command = ['runuser', '-u', owner.pw_name, '--', 'env',
+                   f'XDG_RUNTIME_DIR=/run/user/{owner.pw_uid}',
+                   f'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{owner.pw_uid}/bus', *command]
+    pid = run(*command).stdout.strip()
+    listeners = run('ss', '-H', '-ltnp', f'sport = :{port}').stdout
+    if not pid.isdigit() or int(pid) == 0 or f'pid={pid},' not in listeners:
+        raise RuntimeError(f'SOCKS port is not owned by ssh-tunnel-client@{profile}; start that user service first')
+
+
+def network_details(client, interface):
+    client_ip = ipaddress.IPv4Address(client)
+    if not client_ip.is_private or client_ip.is_loopback or client_ip.is_link_local:
+        raise ValueError('--client must be a private LAN IPv4 address')
+    route = json.loads(run('ip', '-j', '-4', 'route', 'get', client).stdout)[0]
+    device = route.get('dev', '')
+    if interface and interface != device:
+        raise ValueError(f'client route uses {device}, not {interface}')
+    if device == 'lo' or not re.fullmatch(r'[A-Za-z0-9_-]+', device) or route.get('gateway'):
+        raise ValueError('client must be directly connected on a LAN interface')
+    address = route.get('prefsrc', route.get('src'))
+    addresses = json.loads(run('ip', '-j', '-4', 'address', 'show', 'dev', device).stdout)[0]['addr_info']
+    for item in addresses:
+        if item.get('local') == address:
+            subnet = ipaddress.IPv4Network(f"{address}/{item['prefixlen']}", strict=False)
+            if client_ip in subnet and str(client_ip) not in {address, str(subnet.network_address), str(subnet.broadcast_address)}:
+                return device, address, item['prefixlen']
+    raise ValueError('client must be a different host on the same IPv4 subnet')
+
+
+def firewall_rules(client, interface):
+    rules = [
+        ('nat', ['-A', 'STLAN_NAT', '-p', protocol, '--dport', '53', '-j', 'REDIRECT', '--to-ports', str(DNS_PORT)])
+        for protocol in ('tcp', 'udp')
+    ]
+    for network in ('0.0.0.0/8', '10.0.0.0/8', '127.0.0.0/8', '169.254.0.0/16',
+                    '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/4', '240.0.0.0/4'):
+        rules.append(('nat', ['-A', 'STLAN_NAT', '-d', network, '-j', 'RETURN']))
+    rules.extend([
+        ('nat', ['-A', 'STLAN_NAT', '-p', 'tcp', '-j', 'REDIRECT', '--to-ports', str(TCP_PORT)]),
+        ('nat', ['-A', 'STLAN_POST', '-s', client, '-o', interface, '-j', 'MASQUERADE']),
+        ('filter', ['-A', 'STLAN_INPUT', '-i', interface, '-s', client, '-p', 'tcp', '-m', 'multiport', '--dports', f'{TCP_PORT},{DNS_PORT}', '-j', 'ACCEPT']),
+        ('filter', ['-A', 'STLAN_INPUT', '-i', interface, '-s', client, '-p', 'udp', '--dport', str(DNS_PORT), '-j', 'ACCEPT']),
+        ('filter', ['-A', 'STLAN_FWD', '-i', interface, '-s', client, '-p', 'udp', '--dport', '443', '-j', 'REJECT', '--reject-with', 'icmp-port-unreachable']),
+        ('filter', ['-A', 'STLAN_FWD', '-i', interface, '-s', client, '-p', 'udp', '-j', 'ACCEPT']),
+        ('filter', ['-A', 'STLAN_FWD', '-i', interface, '-s', client, '-p', 'icmp', '-j', 'ACCEPT']),
+        ('filter', ['-A', 'STLAN_FWD', '-o', interface, '-d', client, '-m', 'conntrack', '--ctstate', 'ESTABLISHED,RELATED', '-j', 'ACCEPT']),
+        ('filter', ['-A', 'STLAN_FWD', '-i', interface, '-s', client, '-j', 'REJECT', '--reject-with', 'icmp-admin-prohibited']),
+    ])
+    hooks = [
+        ('nat', 'PREROUTING', ['-i', interface, '-s', client, '-j', 'STLAN_NAT']),
+        ('nat', 'POSTROUTING', ['-j', 'STLAN_POST']),
+        ('filter', 'INPUT', ['-j', 'STLAN_INPUT']),
+        ('filter', 'FORWARD', ['-j', 'STLAN_FWD']),
+    ]
+    return rules, hooks
+
+
+def save_state(state):
+    temporary = RUNTIME / 'state.new'
+    temporary.write_text(json.dumps(state, indent=2))
+    temporary.chmod(0o600)
+    temporary.replace(STATE)
+
+
+def cleanup(state):
+    errors = []
+    _, hooks = firewall_rules(state['client'], state['interface'])
+    for table, parent, args in reversed(hooks):
+        if ipt(table, '-C', parent, *args, check=False).returncode == 0:
+            result = ipt(table, '-D', parent, *args, check=False)
+            if result.returncode:
+                errors.append(result.stderr)
+    for table, chain in reversed(CHAINS):
+        if ipt(table, '-S', chain, check=False).returncode == 0:
+            for operation in ('-F', '-X'):
+                result = ipt(table, operation, chain, check=False)
+                if result.returncode:
+                    errors.append(result.stderr)
+    if run('systemctl', 'show', UNIT, '-p', 'LoadState', '--value', check=False).stdout.strip() not in ('', 'not-found'):
+        result = run('systemctl', 'stop', UNIT, check=False)
+        if result.returncode:
+            errors.append(result.stderr)
+    for key, value in state['sysctls'].items():
+        result = run('sysctl', '-q', '-w', f'{key}={value}', check=False)
+        if result.returncode:
+            errors.append(result.stderr)
+    if errors:
+        raise RuntimeError('cleanup incomplete; state retained for retry: ' + '; '.join(errors))
+    STATE.unlink(missing_ok=True)
+
+
+def start(args, owner, host, port):
+    if STATE.exists():
+        raise RuntimeError('LAN gateway state already exists; use status or stop first')
+    device, address, prefix = network_details(args.client, args.interface)
+    bridge = helper_path(owner)
+    if not bridge.is_file() or not bridge.with_name('ssh-tunnel-http-bridge').is_file():
+        raise RuntimeError('LAN and HTTP bridge helpers must be installed together')
+    for table, chain in CHAINS:
+        if ipt(table, '-S', chain, check=False).returncode == 0:
+            raise RuntimeError(f'firewall chain already exists: {chain}; refusing to overwrite it')
+    if run('systemctl', 'show', UNIT, '-p', 'LoadState', '--value', check=False).stdout.strip() not in ('', 'not-found'):
+        raise RuntimeError(f'{UNIT} already exists; refusing to replace it')
+    for listener_port in (TCP_PORT, DNS_PORT):
+        if run('ss', '-H', '-lntu', f'sport = :{listener_port}').stdout.strip():
+            raise RuntimeError(f'port {listener_port} is already in use')
+    check_service(owner, args.profile, port)
+    check_proxy(host, port, args.resolver)
+    # Global ip_forward resets other IPv4 defaults. Enable only this interface.
+    keys = (f'net.ipv4.conf.{device}.forwarding', 'net.ipv4.conf.all.send_redirects',
+            f'net.ipv4.conf.{device}.send_redirects')
+    state = dict(client=args.client, interface=device, address=address, prefix=prefix,
+                 profile=args.profile, owner=owner.pw_name,
+                 sysctls={key: run('sysctl', '-n', key).stdout.strip() for key in keys})
+    save_state(state)
+    try:
+        for table, chain in CHAINS:
+            ipt(table, '-N', chain)
+        rules, hooks = firewall_rules(args.client, device)
+        for table, rule in rules:
+            ipt(table, *rule)
+        for table, parent, hook in hooks:
+            ipt(table, '-I', parent, '1', *hook)
+        run('systemd-run', '--quiet', '--collect', '--unit=ssh-tunnel-lan',
+            '--service-type=exec', f'--uid={owner.pw_name}', '--property=Restart=on-failure',
+            '--property=RestartSec=3', '--property=NoNewPrivileges=yes',
+            '--property=ProtectSystem=strict', '--property=ProtectHome=read-only',
+            '/usr/bin/python3', '-B', str(bridge), '--listen', address, '--client', args.client,
+            '--socks-host', host, '--socks-port', str(port), '--resolver', args.resolver)
+        ready = False
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection((address, DNS_PORT), timeout=0.2) as connection:
+                    connection.settimeout(min(5, max(0.1, deadline - time.monotonic())))
+                    packet = dns_query()
+                    connection.sendall(struct.pack('!H', len(packet)) + packet)
+                    answer = recv_exact(connection, struct.unpack('!H', recv_exact(connection, 2))[0])
+                    if len(answer) >= 12 and answer[:2] == packet[:2] and not answer[3] & 15:
+                        ready = True
+                        break
+            except (OSError, RuntimeError):
+                pass
+            if run('systemctl', 'is-failed', '--quiet', UNIT, check=False).returncode == 0:
+                break
+            time.sleep(0.1)
+        if not ready:
+            raise RuntimeError(f'LAN adapter did not become ready; inspect journalctl -u {UNIT}')
+        run('sysctl', '-q', '-w', f'net.ipv4.conf.{device}.forwarding=1')
+        run('sysctl', '-q', '-w', 'net.ipv4.conf.all.send_redirects=0',
+            f'net.ipv4.conf.{device}.send_redirects=0')
+    except BaseException:
+        cleanup(state)
+        raise
+    print(f'READY: client={args.client}; gateway={address}; DNS={address}; prefix={prefix}; profile={args.profile}')
+    print('Only now set the TV IPv4 gateway and DNS to the address above. Disable IPv6 on that client for this test.')
+    print('The desktop must stay awake and on this LAN. This mode does not survive reboot.')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='command', required=True)
+    for name in ('check', 'start'):
+        command = sub.add_parser(name)
+        command.add_argument('profile')
+        command.add_argument('--owner')
+        command.add_argument('--resolver', default='1.1.1.1')
+        if name == 'start':
+            command.add_argument('--client', required=True)
+            command.add_argument('--interface')
+    sub.add_parser('status')
+    sub.add_parser('stop')
+    args = parser.parse_args()
+    if args.command in ('check', 'start'):
+        owner = owner_account(args.owner)
+        values, host, port = read_profile(owner, args.profile)
+        ipaddress.IPv4Address(args.resolver)
+        for name in ('curl', 'ip'):
+            if not shutil.which(name):
+                raise RuntimeError(f'required command is missing: {name}')
+        if args.command == 'check':
+            check_service(owner, args.profile, port)
+            check_proxy(host, port, args.resolver)
+            print(f'OK: YouTube HTTPS and DNS over TCP through {host}:{port}; jump={values.get("JUMP_HOST") or "none"}; server={values.get("SERVER_HOST")}')
+            return
+    if os.geteuid() != 0:
+        raise RuntimeError('start/status/stop require sudo; check does not')
+    for name in ('iptables', 'sysctl', 'ss', 'systemctl', 'systemd-run'):
+        if not shutil.which(name):
+            raise RuntimeError(f'required command is missing: {name}')
+    if RUNTIME.is_symlink():
+        raise RuntimeError('runtime directory must not be a symlink')
+    RUNTIME.mkdir(mode=0o700, exist_ok=True)
+    if RUNTIME.stat().st_uid != 0:
+        raise RuntimeError('runtime directory must be owned by root')
+    RUNTIME.chmod(0o700)
+    with (RUNTIME / 'lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.command == 'start':
+            start(args, owner, host, port)
+        elif not STATE.exists():
+            print('LAN gateway is not running.')
+        elif args.command == 'stop':
+            cleanup(json.loads(STATE.read_text()))
+            print('LAN gateway stopped; its firewall rules removed and original forwarding settings restored.')
+            print('Return the TV network settings to automatic (DHCP), or use the original router gateway.')
+        else:
+            print(STATE.read_text())
+            print(run('systemctl', 'status', '--no-pager', UNIT, check=False).stdout)
+            print(ipt('nat', '-L', 'STLAN_NAT', '-n', '-v').stdout)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+        print(f'ssh-tunnel-lan: {error}', file=sys.stderr)
+        sys.exit(1)

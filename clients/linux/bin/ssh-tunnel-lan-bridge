@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Transparent IPv4 TCP and DNS adapter for an existing SSH SOCKS profile.
+
+No SSH connection or VPN is created here. The SOCKS handshake and stream relay
+are shared with the existing HTTP CONNECT bridge. Firewall setup is separate.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import ipaddress
+import logging
+import signal
+import socket
+import socketserver
+import struct
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+
+def load_http_bridge():
+    path = Path(__file__).with_name('ssh-tunnel-http-bridge')
+    loader = importlib.machinery.SourceFileLoader('ssh_tunnel_http_bridge', str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+HTTP = load_http_bridge()
+LOG = logging.getLogger('ssh-tunnel-lan')
+
+
+def original_destination(connection: socket.socket) -> tuple[str, int]:
+    # Linux SO_ORIGINAL_DST exposes the destination before iptables REDIRECT.
+    address = connection.getsockopt(socket.SOL_IP, 80, 16)
+    if struct.unpack_from('H', address)[0] != socket.AF_INET:
+        raise ValueError('only IPv4 redirects are supported')
+    host = socket.inet_ntoa(address[4:8])
+    port = struct.unpack_from('!H', address, 2)[0]
+    if (host, port) == connection.getsockname()[:2]:
+        raise ValueError('connection was not redirected')
+    if ipaddress.ip_address(host).is_loopback or port == 0:
+        raise ValueError('invalid redirected destination')
+    return host, port
+
+
+def dns_exchange(config, packet: bytes) -> bytes:
+    if not 12 <= len(packet) <= 65535 or packet[2] & 0x80:
+        raise ValueError('invalid DNS query')
+    with HTTP.socks5_connect(config.socks, config.resolver, 53) as upstream:
+        upstream.settimeout(15)
+        upstream.sendall(struct.pack('!H', len(packet)) + packet)
+        size = struct.unpack('!H', HTTP.receive_exact(upstream, 2))[0]
+        if size < 12:
+            raise ValueError('invalid DNS response size')
+        response = HTTP.receive_exact(upstream, size)
+        if response[:2] != packet[:2] or not response[2] & 0x80:
+            raise ValueError('DNS response does not match the query')
+        return response
+
+
+def dns_failure(packet: bytes) -> bytes:
+    if len(packet) < 12:
+        return b''
+    response = bytearray(packet)
+    response[2] = (response[2] | 0x80) & ~0x02
+    response[3] = (response[3] & 0xF0) | 2  # SERVFAIL, preserving RD/questions.
+    response[6:10] = b'\0\0\0\0'
+    return bytes(response)
+
+
+class BoundedThreads(socketserver.ThreadingMixIn):
+    daemon_threads = True
+    block_on_close = False
+
+    def process_request(self, request, address):
+        if address[0] not in self.config.allowed or not self.slots.acquire(False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self.slots.release()
+
+    def handle_error(self, request, address):
+        LOG.warning('LAN request failed', exc_info=True)
+
+
+class TCPServer(BoundedThreads, socketserver.TCPServer):
+    allow_reuse_address = True
+    request_queue_size = 128
+
+    def __init__(self, address, handler, config):
+        self.config = config
+        self.slots = threading.BoundedSemaphore(128)
+        super().__init__(address, handler)
+
+
+class UDPServer(BoundedThreads, socketserver.UDPServer):
+    allow_reuse_address = True
+    max_packet_size = 65535
+
+    def __init__(self, address, handler, config):
+        self.config = config
+        self.slots = threading.BoundedSemaphore(32)
+        super().__init__(address, handler)
+
+
+class TransparentTCP(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            target = self.server.config.destination(self.request)
+            with HTTP.socks5_connect(self.server.config.socks, *target) as upstream:
+                # Bound abandoned connections while allowing long video playback.
+                self.request.settimeout(600)
+                upstream.settimeout(600)
+                HTTP.relay(self.request, upstream)
+        except (OSError, ValueError, HTTP.BridgeError) as error:
+            LOG.debug('TCP request ended: %s', error)
+
+
+class DNSTCP(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(15)
+        try:
+            for _ in range(256):
+                size = struct.unpack('!H', HTTP.receive_exact(self.request, 2))[0]
+                if size < 12:
+                    return
+                packet = HTTP.receive_exact(self.request, size)
+                try:
+                    answer = dns_exchange(self.server.config, packet)
+                except (OSError, ValueError, HTTP.BridgeError):
+                    answer = dns_failure(packet)
+                self.request.sendall(struct.pack('!H', len(answer)) + answer)
+        except (OSError, ValueError, HTTP.BridgeError):
+            return
+
+
+class DNSUDP(socketserver.BaseRequestHandler):
+    def handle(self):
+        packet, connection = self.request
+        if len(packet) < 12 or packet[2] & 0x80:
+            return
+        try:
+            answer = dns_exchange(self.server.config, packet)
+            if len(answer) > 65507:
+                answer = dns_failure(packet)
+        except (OSError, ValueError, HTTP.BridgeError):
+            answer = dns_failure(packet)
+        connection.sendto(answer, self.client_address)
+
+
+def make_servers(listen, client, socks, resolver, tcp_port, dns_port):
+    config = SimpleNamespace(
+        allowed={client, listen}, socks=socks, resolver=resolver,
+        destination=original_destination,
+    )
+    servers = []
+    try:
+        servers.append(TCPServer((listen, tcp_port), TransparentTCP, config))
+        servers.append(TCPServer((listen, dns_port), DNSTCP, config))
+        servers.append(UDPServer((listen, dns_port), DNSUDP, config))
+        return servers
+    except BaseException:
+        for server in servers:
+            server.server_close()
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--listen', required=True)
+    parser.add_argument('--client', required=True)
+    parser.add_argument('--socks-host', default='127.0.0.1')
+    parser.add_argument('--socks-port', type=int, required=True)
+    parser.add_argument('--resolver', default='1.1.1.1')
+    parser.add_argument('--tcp-port', type=int, default=12345)
+    parser.add_argument('--dns-port', type=int, default=12353)
+    args = parser.parse_args()
+    for address in (args.listen, args.client, args.socks_host, args.resolver):
+        ipaddress.IPv4Address(address)
+    for port in (args.socks_port, args.tcp_port, args.dns_port):
+        if not 1 <= port <= 65535:
+            parser.error('ports must be between 1 and 65535')
+    if args.tcp_port == args.dns_port:
+        parser.error('TCP and DNS ports must differ')
+    logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
+    servers = make_servers(args.listen, args.client, (args.socks_host, args.socks_port),
+                           args.resolver, args.tcp_port, args.dns_port)
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    LOG.info('Ready: client %s; TCP %s:%s; DNS %s:%s; existing SOCKS %s:%s',
+             args.client, args.listen, args.tcp_port, args.listen, args.dns_port,
+             args.socks_host, args.socks_port)
+    try:
+        stop.wait()
+    finally:
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == '__main__':
+    main()
